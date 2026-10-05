@@ -73,3 +73,4 @@ export * from "./messengerLog";
 export * from "./metaWhatsAppAccount";
 export * from "./metaMessageTemplate";
 export * from "./metaMessageLog";
+export * from "./festivalEvent";

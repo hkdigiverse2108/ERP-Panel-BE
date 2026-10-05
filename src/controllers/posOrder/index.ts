@@ -1,7 +1,13 @@
-import { apiResponse, HTTP_STATUS, PAY_LATER_STATUS, PAYMENT_MODE, POS_ORDER_STATUS, POS_PAYMENT_STATUS, POS_PAYMENT_TYPE, POS_VOUCHER_TYPE, REDEEM_CREDIT_TYPE, REDEEM_CREDIT_MODEL, CASH_REGISTER_STATUS, PREFIX_MODULES } from "../../common";
-import { contactModel, productModel, taxModel, branchModel, PosOrderModel, additionalChargeModel, PosPaymentModel, userModel, stockModel, couponModel, loyaltyPointsModel, returnPosOrderModel, PosCashRegisterModel, posCreditNoteModel, discountModel } from "../../database";
+import { apiResponse, HTTP_STATUS, PAY_LATER_STATUS, PAYMENT_MODE, POS_ORDER_STATUS, POS_PAYMENT_STATUS, POS_PAYMENT_TYPE, POS_VOUCHER_TYPE, REDEEM_CREDIT_TYPE, REDEEM_CREDIT_MODEL, CASH_REGISTER_STATUS, PREFIX_MODULES, KOT_STATUS } from "../../common";
+import { contactModel, productModel, taxModel, branchModel, PosOrderModel, additionalChargeModel, PosPaymentModel, userModel, stockModel, couponModel, loyaltyPointsModel, returnPosOrderModel, PosCashRegisterModel, posCreditNoteModel, discountModel, FestivalEventModel, moduleModel, permissionModel } from "../../database";
+import {
+  ensurePresetFestivalsExist,
+  PRESET_FESTIVAL_METADATA,
+  getOrCreateFestivalEvent,
+  getDynamicRollingYears,
+} from "./festivalHelper";
 import { applyDateFilter, checkBranch, checkCompany, checkIdExist, checkStockQty, countData, createOne, deductStock, getAndIncrementPrefix, getDataWithSorting, getFirstMatch, handleIncludeId, incrementStock, reqInfo, responseMessage, updateData } from "../../helper";
-import { addPosOrderSchema, deletePosOrderSchema, editPosOrderSchema, getPosOrderSchema, releasePosOrderSchema, getCustomerPosDetailsSchema } from "../../validation";
+import { addPosOrderSchema, deletePosOrderSchema, editPosOrderSchema, getPosOrderSchema, releasePosOrderSchema, getCustomerPosDetailsSchema, updateKotStatusSchema, updateKotItemStatusSchema } from "../../validation";
 import { applyCoupon, applyLoyalty, applyPosDiscount, applyRedeemCredit, revertCoupon, revertDiscount, revertLoyalty, revertRedeemCredit } from "./helper";
 
 const ObjectId = require("mongoose").Types.ObjectId;
@@ -75,6 +81,53 @@ export const addPosOrder = async (req, res) => {
       model: PosOrderModel,
       fieldName: "orderNo",
     });
+
+    // Check if user / company has KOT module access before generating token
+    let hasKotAccess = false;
+    const kotModule = await moduleModel.findOne({
+      tabName: { $regex: /^kot$/i },
+      isDeleted: false,
+    });
+    if (kotModule && user?._id) {
+      const perm = await permissionModel.findOne({
+        userId: user._id,
+        moduleId: kotModule._id,
+        isDeleted: false,
+        isActive: true,
+      });
+      if (perm && (perm.view || perm.add)) {
+        hasKotAccess = true;
+      }
+    }
+
+    // Auto-generate daily token number for the branch ONLY IF KOT access exists or token was explicitly passed
+    if (hasKotAccess || value.tokenNumber) {
+      if (!value.tokenNumber) {
+        const todayStart = new Date();
+        todayStart.setHours(0, 0, 0, 0);
+        const todayEnd = new Date();
+        todayEnd.setHours(23, 59, 59, 999);
+
+        const lastOrderToday = await PosOrderModel.findOne({
+          branchId: value.branchId,
+          isDeleted: false,
+          createdAt: { $gte: todayStart, $lte: todayEnd },
+          tokenNumber: { $gt: 0 },
+        })
+          .sort({ tokenNumber: -1 })
+          .select("tokenNumber")
+          .lean();
+
+        value.tokenNumber = ((lastOrderToday as any)?.tokenNumber || 0) + 1;
+      }
+
+      if (!value.kotStatus) {
+        value.kotStatus = KOT_STATUS.PENDING;
+      }
+    } else {
+      value.tokenNumber = 0;
+      value.kotStatus = null;
+    }
 
     // Set hold date if status is hold
     if (value.status === POS_ORDER_STATUS.HOLD) {
@@ -1418,79 +1471,679 @@ export const releasePosOrder = async (req, res) => {
   }
 };
 
-export const festivalAnalytics = async (req, res) => {
+export const getFestivalTags = async (req, res) => {
   reqInfo(req);
   try {
     const { user } = req?.headers;
     const companyId = user?.companyId?._id || user?.companyId;
-    const { startDate, endDate } = req.query;
 
-    if (!startDate || !endDate) {
-      return res.status(HTTP_STATUS.BAD_REQUEST).json(new apiResponse(HTTP_STATUS.BAD_REQUEST, "Start date and End date are required", {}, {}));
+    await ensurePresetFestivalsExist();
+
+    const currentYear = new Date().getFullYear();
+    const dynamicYears = getDynamicRollingYears(currentYear);
+
+    // Fetch distinct tags from DB for presets + this company
+    const events = await FestivalEventModel.find({
+      $or: [{ isPreset: true }, { companyId }],
+    }).sort({ year: -1 }).lean();
+
+    const tagMap = new Map<string, { tag: string; label: string; icon: string; description: string; years: number[]; isCustom: boolean }>();
+
+    // First populate all preset metadata with dynamic rolling years
+    for (const [tagKey, meta] of Object.entries(PRESET_FESTIVAL_METADATA)) {
+      tagMap.set(tagKey, {
+        tag: tagKey,
+        label: meta.label,
+        icon: meta.icon,
+        description: meta.description,
+        years: [...dynamicYears],
+        isCustom: false,
+      });
     }
 
-    const start = new Date(startDate as string);
-    const end = new Date(endDate as string);
-
-    const criteria: any = {
-      isDeleted: false,
-      companyId,
-      status: { $ne: POS_ORDER_STATUS.CANCELLED },
-      createdAt: { $gte: start, $lte: end }
-    };
-
-    const orders = await PosOrderModel.find(criteria)
-      .populate("customerId")
-      .populate("items.productId")
-      .lean();
-
-    let totalSales = 0;
-    const customerMap = new Map();
-    const productQtyMap = new Map();
-
-    for (const order of orders) {
-      totalSales += order.totalAmount || 0;
-
-      if (order.customerId) {
-        const custId = order.customerId._id.toString();
-        if (!customerMap.has(custId)) {
-          customerMap.set(custId, {
-            _id: order.customerId._id,
-            name: `${order.customerId.firstName} ${order.customerId.lastName || ""}`.trim(),
-            phone: order.customerId.phoneNo ? `${order.customerId.phoneNo.countryCode}-${order.customerId.phoneNo.phoneNo}` : "-",
-            whatsapp: order.customerId.whatsappNo ? `${order.customerId.whatsappNo.countryCode}-${order.customerId.whatsappNo.phoneNo}` : "-",
-          });
-        }
-      }
-
-      if (order.items) {
-        for (const item of order.items) {
-          if (item.productId) {
-            const prodId = item.productId._id.toString();
-            const current = productQtyMap.get(prodId) || { name: item.productId.name, qty: 0 };
-            current.qty += item.qty || 0;
-            productQtyMap.set(prodId, current);
-          }
+    for (const ev of events) {
+      if (!tagMap.has(ev.tag)) {
+        tagMap.set(ev.tag, {
+          tag: ev.tag,
+          label: ev.name.replace(/\s*\d{4}$/, ""),
+          icon: "🎉",
+          description: ev.description || "Custom Promotional Event",
+          years: [ev.year],
+          isCustom: !ev.isPreset,
+        });
+      } else {
+        const item = tagMap.get(ev.tag)!;
+        if (!item.years.includes(ev.year)) {
+          item.years.push(ev.year);
+          item.years.sort((a, b) => b - a);
         }
       }
     }
 
-    const customers = Array.from(customerMap.values());
-    const topProducts = Array.from(productQtyMap.values())
-      .sort((a: any, b: any) => b.qty - a.qty)
-      .slice(0, 5);
-
-    return res.status(HTTP_STATUS.OK).json(new apiResponse(HTTP_STATUS.OK, "Festival analytics retrieved successfully", {
-      totalSales,
-      ordersCount: orders.length,
-      customers,
-      topProducts
-    }, {}));
+    return res.status(HTTP_STATUS.OK).json(new apiResponse(HTTP_STATUS.OK, "Festival tags retrieved successfully", Array.from(tagMap.values()), {}));
   } catch (error) {
     console.error(error);
     return res.status(HTTP_STATUS.INTERNAL_SERVER_ERROR).json(new apiResponse(HTTP_STATUS.INTERNAL_SERVER_ERROR, error?.message || responseMessage?.internalServerError, {}, error));
   }
 };
+
+export const getFestivalEvents = async (req, res) => {
+  reqInfo(req);
+  try {
+    const { user } = req?.headers;
+    const companyId = user?.companyId?._id || user?.companyId;
+    const { tag, year } = req.query;
+
+    await ensurePresetFestivalsExist();
+
+    const criteria: any = {
+      $or: [{ isPreset: true }, { companyId }],
+    };
+    if (tag) criteria.tag = (tag as string).toUpperCase();
+    if (year) criteria.year = Number(year);
+
+    const events = await FestivalEventModel.find(criteria).sort({ startDate: -1 }).lean();
+    return res.status(HTTP_STATUS.OK).json(new apiResponse(HTTP_STATUS.OK, "Festival events retrieved successfully", events, {}));
+  } catch (error) {
+    console.error(error);
+    return res.status(HTTP_STATUS.INTERNAL_SERVER_ERROR).json(new apiResponse(HTTP_STATUS.INTERNAL_SERVER_ERROR, error?.message || responseMessage?.internalServerError, {}, error));
+  }
+};
+
+export const createFestivalEvent = async (req, res) => {
+  reqInfo(req);
+  try {
+    const { user } = req?.headers;
+    const companyId = user?.companyId?._id || user?.companyId;
+    const { name, tag, year, startDate, endDate, description } = req.body;
+
+    if (!name || !tag || !startDate || !endDate) {
+      return res.status(HTTP_STATUS.BAD_REQUEST).json(new apiResponse(HTTP_STATUS.BAD_REQUEST, "Name, tag, start date and end date are required", {}, {}));
+    }
+
+    const start = new Date(startDate);
+    const end = new Date(endDate);
+    const eventYear = Number(year) || start.getFullYear();
+
+    // Upsert company-specific custom festival event so any store can override dates anytime
+    const event = await FestivalEventModel.findOneAndUpdate(
+      { tag: tag.toUpperCase().trim(), year: eventYear, companyId },
+      {
+        name,
+        tag: tag.toUpperCase().trim(),
+        year: eventYear,
+        startDate: start,
+        endDate: end,
+        description: description || "",
+        isPreset: false,
+        companyId,
+        createdBy: user?._id,
+      },
+      { upsert: true, new: true }
+    );
+
+    return res.status(HTTP_STATUS.CREATED).json(new apiResponse(HTTP_STATUS.CREATED, "Festival event saved successfully for your company", event, {}));
+  } catch (error) {
+    console.error(error);
+    return res.status(HTTP_STATUS.INTERNAL_SERVER_ERROR).json(new apiResponse(HTTP_STATUS.INTERNAL_SERVER_ERROR, error?.message || responseMessage?.internalServerError, {}, error));
+  }
+};
+
+export const deleteFestivalEvent = async (req, res) => {
+  reqInfo(req);
+  try {
+    const { user } = req?.headers;
+    const companyId = user?.companyId?._id || user?.companyId;
+    const { id } = req.params;
+
+    const query: any = { companyId, isPreset: false };
+    if (id && id.length === 24) {
+      query._id = id;
+    } else if (id) {
+      query.tag = id.toUpperCase();
+      if (req.query.year) {
+        query.year = Number(req.query.year);
+      }
+    }
+
+    const result = await FestivalEventModel.deleteMany(query);
+    return res.status(HTTP_STATUS.OK).json(new apiResponse(HTTP_STATUS.OK, "Custom festival dates reset to standard successfully", result, {}));
+  } catch (error) {
+    console.error(error);
+    return res.status(HTTP_STATUS.INTERNAL_SERVER_ERROR).json(new apiResponse(HTTP_STATUS.INTERNAL_SERVER_ERROR, error?.message || responseMessage?.internalServerError, {}, error));
+  }
+};
+
+export const festivalAnalytics = async (req, res) => {
+  reqInfo(req);
+  try {
+    const { user } = req?.headers;
+    const companyId = user?.companyId?._id || user?.companyId;
+    const { tag, year, compareYear, startDate, endDate, compareStartDate, compareEndDate } = req.query;
+
+    await ensurePresetFestivalsExist();
+
+    let currentStart: Date;
+    let currentEnd: Date;
+    let compareStart: Date | null = null;
+    let compareEnd: Date | null = null;
+    let selectedEventName = "Festival Analytics";
+    let compareEventName = "Comparison Period";
+    let activeTag = tag ? (tag as string).toUpperCase() : "NAVRATRI";
+    let currentEvent: any = null;
+
+    // 1. Resolve Current Period and Comparison Period
+    if (tag) {
+      const currentCalendarYear = new Date().getFullYear();
+      const targetYear = Number(year) || currentCalendarYear;
+      const targetCompareYear = Number(compareYear) || targetYear - 1;
+
+      // Look up current festival for this company (or preset fallback)
+      currentEvent = await getOrCreateFestivalEvent(activeTag, targetYear, companyId);
+
+      currentStart = currentEvent.startDate;
+      currentEnd = currentEvent.endDate;
+      selectedEventName = currentEvent.name;
+
+      // Check if user has explicitly passed custom compare dates
+      if (compareStartDate && compareEndDate) {
+        compareStart = new Date(compareStartDate as string);
+        compareEnd = new Date(compareEndDate as string);
+        compareEventName = `Comparison Period (${targetCompareYear})`;
+      } else {
+        // Look up previous festival for this company
+        const prevCustom = await FestivalEventModel.findOne({
+          tag: activeTag,
+          year: targetCompareYear,
+          companyId,
+          isPreset: false,
+        }).lean();
+
+        if (prevCustom) {
+          compareStart = new Date(prevCustom.startDate);
+          compareEnd = new Date(prevCustom.endDate);
+          compareEventName = prevCustom.name;
+        } else if (!currentEvent.isPreset) {
+          // If the merchant set a custom date window for this festival, align comparison period to the EXACT same date window shifted by -1 year
+          const prevS = new Date(currentStart);
+          prevS.setFullYear(prevS.getFullYear() - 1);
+          const prevE = new Date(currentEnd);
+          prevE.setFullYear(prevE.getFullYear() - 1);
+          compareStart = prevS;
+          compareEnd = prevE;
+          compareEventName = `${selectedEventName} (Same Period ${targetCompareYear})`;
+        } else {
+          // Standard preset comparison
+          const defaultPrev = await getOrCreateFestivalEvent(activeTag, targetCompareYear, companyId);
+          compareStart = defaultPrev.startDate;
+          compareEnd = defaultPrev.endDate;
+          compareEventName = defaultPrev.name;
+        }
+      }
+    } else if (startDate && endDate) {
+      currentStart = new Date(startDate as string);
+      currentEnd = new Date(endDate as string);
+      selectedEventName = "Custom Period";
+
+      if (compareStartDate && compareEndDate) {
+        compareStart = new Date(compareStartDate as string);
+        compareEnd = new Date(compareEndDate as string);
+        compareEventName = "Custom Comparison Period";
+      } else {
+        const prevS = new Date(currentStart);
+        prevS.setFullYear(prevS.getFullYear() - 1);
+        const prevE = new Date(currentEnd);
+        prevE.setFullYear(prevE.getFullYear() - 1);
+        compareStart = prevS;
+        compareEnd = prevE;
+        compareEventName = "Same Period Last Year";
+      }
+    } else {
+      // Default to current year NAVRATRI
+      const currentCalendarYear = new Date().getFullYear();
+      const defaultEvent = await getOrCreateFestivalEvent("NAVRATRI", currentCalendarYear, companyId);
+      currentEvent = defaultEvent;
+      const prevDefaultEvent = await getOrCreateFestivalEvent("NAVRATRI", currentCalendarYear - 1, companyId);
+      currentStart = defaultEvent.startDate;
+      currentEnd = defaultEvent.endDate;
+      selectedEventName = defaultEvent.name;
+
+      if (prevDefaultEvent) {
+        compareStart = prevDefaultEvent.startDate;
+        compareEnd = prevDefaultEvent.endDate;
+        compareEventName = prevDefaultEvent.name;
+      }
+    }
+
+    // 2. Fetch Orders for Current Period
+    const currentOrders = await PosOrderModel.find({
+      isDeleted: false,
+      companyId,
+      status: { $ne: POS_ORDER_STATUS.CANCELLED },
+      createdAt: { $gte: currentStart, $lte: currentEnd },
+    })
+      .populate("customerId")
+      .populate({ path: "items.productId", populate: { path: "categoryId" } })
+      .lean();
+
+    // 3. Fetch Orders for Comparison Period
+    let compareOrders: any[] = [];
+    if (compareStart && compareEnd) {
+      compareOrders = await PosOrderModel.find({
+        isDeleted: false,
+        companyId,
+        status: { $ne: POS_ORDER_STATUS.CANCELLED },
+        createdAt: { $gte: compareStart, $lte: compareEnd },
+      })
+        .populate("customerId")
+        .populate({ path: "items.productId", populate: { path: "categoryId" } })
+        .lean();
+    }
+
+    // 4. Summaries & Metric Calculations
+    let currentTotalSales = 0;
+    let currentTotalItems = 0;
+    const currentProductMap = new Map<string, any>();
+    const customerMap = new Map<string, any>();
+    const dailyMap = new Map<string, { date: string; dayLabel: string; sales: number; orders: number }>();
+
+    for (const order of currentOrders) {
+      const orderTotal = order.totalAmount || 0;
+      currentTotalSales += orderTotal;
+
+      // Daily breakdown
+      const orderDate = new Date(order.createdAt).toISOString().split("T")[0];
+      if (!dailyMap.has(orderDate)) {
+        dailyMap.set(orderDate, { date: orderDate, dayLabel: orderDate, sales: orderTotal, orders: 1 });
+      } else {
+        const dayItem = dailyMap.get(orderDate)!;
+        dayItem.sales += orderTotal;
+        dayItem.orders += 1;
+      }
+
+      // Customer Tracking
+      if (order.customerId) {
+        const custId = order.customerId._id.toString();
+        if (!customerMap.has(custId)) {
+          customerMap.set(custId, {
+            _id: order.customerId._id,
+            name: `${order.customerId.firstName || ""} ${order.customerId.lastName || ""}`.trim() || order.customerId.companyName || "Walk-in Customer",
+            phone: order.customerId.phoneNo ? `${order.customerId.phoneNo.countryCode || ""}${order.customerId.phoneNo.phoneNo}` : "-",
+            whatsapp: order.customerId.whatsappNo ? `${order.customerId.whatsappNo.countryCode || ""}${order.customerId.whatsappNo.phoneNo}` : (order.customerId.phoneNo ? `${order.customerId.phoneNo.countryCode || ""}${order.customerId.phoneNo.phoneNo}` : "-"),
+            ordersCount: 1,
+            totalSpent: orderTotal,
+          });
+        } else {
+          const cust = customerMap.get(custId)!;
+          cust.ordersCount += 1;
+          cust.totalSpent += orderTotal;
+        }
+      }
+
+      // Item Tracking
+      if (order.items) {
+        for (const item of order.items) {
+          if (item.productId) {
+            const prodId = item.productId._id.toString();
+            const qty = item.qty || 0;
+            const amount = (item.rate || 0) * qty;
+            currentTotalItems += qty;
+
+            if (!currentProductMap.has(prodId)) {
+              currentProductMap.set(prodId, {
+                _id: prodId,
+                name: item.productId.name,
+                sku: item.productId.sku || "-",
+                category: item.productId.categoryId?.name || "General",
+                unitPrice: item.rate || item.productId.sellingPrice || 0,
+                currentQty: qty,
+                currentRevenue: amount,
+                currentOrders: 1,
+              });
+            } else {
+              const p = currentProductMap.get(prodId)!;
+              p.currentQty += qty;
+              p.currentRevenue += amount;
+              p.currentOrders += 1;
+            }
+          }
+        }
+      }
+    }
+
+    // 5. Compare Period Aggregations
+    let compareTotalSales = 0;
+    let compareTotalItems = 0;
+    const compareProductMap = new Map<string, any>();
+
+    for (const order of compareOrders) {
+      const orderTotal = order.totalAmount || 0;
+      compareTotalSales += orderTotal;
+
+      if (order.items) {
+        for (const item of order.items) {
+          if (item.productId) {
+            const prodId = item.productId._id.toString();
+            const qty = item.qty || 0;
+            const amount = (item.rate || 0) * qty;
+            compareTotalItems += qty;
+
+            if (!compareProductMap.has(prodId)) {
+              compareProductMap.set(prodId, {
+                _id: prodId,
+                name: item.productId.name,
+                sku: item.productId.sku || "-",
+                category: item.productId.categoryId?.name || "General",
+                unitPrice: item.rate || item.productId.sellingPrice || 0,
+                prevQty: qty,
+                prevRevenue: amount,
+                prevOrders: 1,
+              });
+            } else {
+              const p = compareProductMap.get(prodId)!;
+              p.prevQty += qty;
+              p.prevRevenue += amount;
+              p.prevOrders += 1;
+            }
+          }
+        }
+      }
+    }
+
+    // 6. Merge Products & Calculate YoY Growth and Stock Recommendations
+    const allProductIds = new Set([...currentProductMap.keys(), ...compareProductMap.keys()]);
+    const mergedProducts: any[] = [];
+
+    for (const pId of allProductIds) {
+      const curr = currentProductMap.get(pId);
+      const prev = compareProductMap.get(pId);
+
+      const name = curr?.name || prev?.name || "Product";
+      const sku = curr?.sku || prev?.sku || "-";
+      const category = curr?.category || prev?.category || "General";
+      const unitPrice = curr?.unitPrice || prev?.unitPrice || 0;
+      const currentQty = curr?.currentQty || 0;
+      const currentRevenue = curr?.currentRevenue || 0;
+      const prevQty = prev?.prevQty || 0;
+      const prevRevenue = prev?.prevRevenue || 0;
+
+      let qtyGrowth = 0;
+      if (prevQty > 0) {
+        qtyGrowth = Math.round(((currentQty - prevQty) / prevQty) * 100);
+      } else if (currentQty > 0) {
+        qtyGrowth = 100;
+      }
+
+      let revenueGrowth = 0;
+      if (prevRevenue > 0) {
+        revenueGrowth = Math.round(((currentRevenue - prevRevenue) / prevRevenue) * 100);
+      } else if (currentRevenue > 0) {
+        revenueGrowth = 100;
+      }
+
+      // Stock & Inventory Recommendation
+      let stockRecommendation = "STABLE";
+      let recommendationReason = "Sales are steady compared to previous festival.";
+      let suggestedOrderQty = Math.round(Math.max(currentQty, prevQty) * 1.1) || 10;
+
+      if (prevQty > 0 && currentQty === 0) {
+        stockRecommendation = "HIGH_DEMAND_PREPARE";
+        recommendationReason = `High performer in previous festival (${prevQty} units sold). Stock up in advance!`;
+        suggestedOrderQty = Math.round(prevQty * 1.15);
+      } else if (qtyGrowth > 20) {
+        stockRecommendation = "HIGH_DEMAND_INCREASE";
+        recommendationReason = `Demand surge (+${qtyGrowth}%). Increase purchase order by +25% to prevent out-of-stock.`;
+        suggestedOrderQty = Math.round(currentQty * 1.25);
+      } else if (qtyGrowth < -20) {
+        stockRecommendation = "LOW_DEMAND_CAUTION";
+        recommendationReason = `Sales dipped by ${qtyGrowth}%. Avoid over-purchasing surplus inventory.`;
+        suggestedOrderQty = Math.round(currentQty * 0.9);
+      }
+
+      mergedProducts.push({
+        _id: pId,
+        name,
+        sku,
+        category,
+        unitPrice,
+        currentQty,
+        currentRevenue,
+        prevQty,
+        prevRevenue,
+        qtyGrowth,
+        revenueGrowth,
+        stockRecommendation,
+        recommendationReason,
+        suggestedOrderQty,
+      });
+    }
+
+    // Sort products: prioritize highest revenue / sales
+    mergedProducts.sort((a, b) => (b.currentRevenue || b.prevRevenue) - (a.currentRevenue || a.prevRevenue));
+
+    const salesGrowth = compareTotalSales > 0 ? Math.round(((currentTotalSales - compareTotalSales) / compareTotalSales) * 100) : (currentTotalSales > 0 ? 100 : 0);
+    const ordersGrowth = compareOrders.length > 0 ? Math.round(((currentOrders.length - compareOrders.length) / compareOrders.length) * 100) : (currentOrders.length > 0 ? 100 : 0);
+
+    const customers = Array.from(customerMap.values())
+      .sort((a, b) => b.totalSpent - a.totalSpent)
+      .slice(0, 15);
+
+    const dailyTrend = Array.from(dailyMap.values()).sort((a, b) => a.date.localeCompare(b.date));
+
+    return res.status(HTTP_STATUS.OK).json(
+      new apiResponse(HTTP_STATUS.OK, "Festival analytics retrieved successfully", {
+        tag: activeTag,
+        selectedEventName,
+        compareEventName,
+        isCustomDates: currentEvent ? !currentEvent.isPreset : false,
+        currentEventId: currentEvent?._id || null,
+        currentPeriod: {
+          startDate: currentStart,
+          endDate: currentEnd,
+          totalSales: currentTotalSales,
+          totalOrders: currentOrders.length,
+          totalItemsSold: currentTotalItems,
+          averageOrderValue: currentOrders.length ? Math.round(currentTotalSales / currentOrders.length) : 0,
+        },
+        comparePeriod: {
+          startDate: compareStart,
+          endDate: compareEnd,
+          totalSales: compareTotalSales,
+          totalOrders: compareOrders.length,
+          totalItemsSold: compareTotalItems,
+          averageOrderValue: compareOrders.length ? Math.round(compareTotalSales / compareOrders.length) : 0,
+        },
+        growth: {
+          salesGrowth,
+          ordersGrowth,
+        },
+        products: mergedProducts,
+        dailyTrend,
+        topCustomers: customers,
+      }, {})
+    );
+  } catch (error) {
+    console.error(error);
+    return res.status(HTTP_STATUS.INTERNAL_SERVER_ERROR).json(new apiResponse(HTTP_STATUS.INTERNAL_SERVER_ERROR, error?.message || responseMessage?.internalServerError, {}, error));
+  }
+};
+
+export const getKotOrders = async (req, res) => {
+  reqInfo(req);
+  try {
+    const { user } = req?.headers;
+    const companyId = user?.companyId?._id || user?.companyId;
+    const branchId = req.query.branchId || user?.branchId?._id || user?.branchId;
+    const { status, search, date } = req.query;
+
+    // Verify requesting user has KOT view permission
+    const kotModule = await moduleModel.findOne({
+      tabName: { $regex: /^kot$/i },
+      isDeleted: false,
+    });
+    if (kotModule && user?._id) {
+      const perm = await permissionModel.findOne({
+        userId: user._id,
+        moduleId: kotModule._id,
+        isDeleted: false,
+        isActive: true,
+      });
+      if (perm && !perm.view) {
+        return res.status(HTTP_STATUS.FORBIDDEN).json(
+          new apiResponse(HTTP_STATUS.FORBIDDEN, "You do not have permission to view KOT orders", [], {})
+        );
+      }
+    }
+
+    const matchQuery: any = {
+      isDeleted: false,
+      tokenNumber: { $gt: 0 },
+      kotStatus: { $exists: true, $ne: null },
+      status: { $ne: POS_ORDER_STATUS.CANCELLED },
+    };
+
+    if (companyId) {
+      matchQuery.companyId = new ObjectId(companyId);
+    }
+
+    if (branchId) {
+      matchQuery.branchId = new ObjectId(branchId);
+    }
+
+    // Filter by KOT Status
+    if (status && status !== "all") {
+      matchQuery.kotStatus = status;
+    } else if (!status) {
+      // Default: Active kitchen orders (Pending, Preparing, Ready)
+      matchQuery.kotStatus = { $in: [KOT_STATUS.PENDING, KOT_STATUS.PREPARING, KOT_STATUS.READY] };
+    }
+
+    // Date filter: default to today if not 'all' or specified
+    if (date !== "all") {
+      const targetDate = date ? new Date(date as string) : new Date();
+      const dayStart = new Date(targetDate);
+      dayStart.setHours(0, 0, 0, 0);
+      const dayEnd = new Date(targetDate);
+      dayEnd.setHours(23, 59, 59, 999);
+      matchQuery.createdAt = { $gte: dayStart, $lte: dayEnd };
+    }
+
+    // Search filter (Token number or Order No)
+    if (search) {
+      const searchNum = Number(search);
+      if (!isNaN(searchNum) && searchNum > 0) {
+        matchQuery.$or = [
+          { tokenNumber: searchNum },
+          { orderNo: { $regex: search, $options: "i" } },
+        ];
+      } else {
+        matchQuery.orderNo = { $regex: search, $options: "i" };
+      }
+    }
+
+    const orders = await PosOrderModel.find(matchQuery)
+      .populate("customerId", "firstName lastName phoneNo companyName")
+      .populate("salesManId", "fullName username name email")
+      .populate("createdBy", "fullName username name email")
+      .populate("items.productId", "name code categoryId")
+      .sort({ createdAt: -1 })
+      .lean();
+
+    return res.status(HTTP_STATUS.OK).json(
+      new apiResponse(HTTP_STATUS.OK, "KOT orders fetched successfully", orders, {})
+    );
+  } catch (error) {
+    console.error(error);
+    return res.status(HTTP_STATUS.INTERNAL_SERVER_ERROR).json(
+      new apiResponse(HTTP_STATUS.INTERNAL_SERVER_ERROR, responseMessage?.internalServerError, {}, error)
+    );
+  }
+};
+
+export const updateKotStatus = async (req, res) => {
+  reqInfo(req);
+  try {
+    const { id } = req.params;
+    const { error, value } = updateKotStatusSchema.validate(req.body);
+
+    if (error) {
+      return res.status(HTTP_STATUS.BAD_REQUEST).json(
+        new apiResponse(HTTP_STATUS.BAD_REQUEST, error?.details[0]?.message, {}, {})
+      );
+    }
+
+    const order = await PosOrderModel.findOne({ _id: id, isDeleted: false });
+    if (!order) {
+      return res.status(HTTP_STATUS.NOT_FOUND).json(
+        new apiResponse(HTTP_STATUS.NOT_FOUND, "POS Order not found", {}, {})
+      );
+    }
+
+    order.kotStatus = value.kotStatus;
+    if (value.kotStatus === KOT_STATUS.PREPARING && !order.kotPreparedAt) {
+      // Order started preparing
+    } else if (value.kotStatus === KOT_STATUS.READY) {
+      order.kotPreparedAt = new Date();
+    } else if (value.kotStatus === KOT_STATUS.DELIVERED) {
+      order.kotDeliveredAt = new Date();
+    }
+
+    await order.save();
+
+    return res.status(HTTP_STATUS.OK).json(
+      new apiResponse(HTTP_STATUS.OK, `KOT Status updated to ${value.kotStatus}`, order, {})
+    );
+  } catch (error) {
+    console.error(error);
+    return res.status(HTTP_STATUS.INTERNAL_SERVER_ERROR).json(
+      new apiResponse(HTTP_STATUS.INTERNAL_SERVER_ERROR, responseMessage?.internalServerError, {}, error)
+    );
+  }
+};
+
+export const updateKotItemStatus = async (req, res) => {
+  reqInfo(req);
+  try {
+    const { id } = req.params;
+    const { error, value } = updateKotItemStatusSchema.validate(req.body);
+
+    if (error) {
+      return res.status(HTTP_STATUS.BAD_REQUEST).json(
+        new apiResponse(HTTP_STATUS.BAD_REQUEST, error?.details[0]?.message, {}, {})
+      );
+    }
+
+    const order = await PosOrderModel.findOne({ _id: id, isDeleted: false });
+    if (!order) {
+      return res.status(HTTP_STATUS.NOT_FOUND).json(
+        new apiResponse(HTTP_STATUS.NOT_FOUND, "POS Order not found", {}, {})
+      );
+    }
+
+    if (order.items && order.items[value.itemIndex]) {
+      order.items[value.itemIndex].isPrepared = value.isPrepared;
+
+      // Auto update order status if all items are prepared
+      const allPrepared = order.items.every((it: any) => it.isPrepared);
+      if (allPrepared && order.kotStatus === KOT_STATUS.PREPARING) {
+        order.kotStatus = KOT_STATUS.READY;
+        order.kotPreparedAt = new Date();
+      }
+
+      await order.save();
+    }
+
+    return res.status(HTTP_STATUS.OK).json(
+      new apiResponse(HTTP_STATUS.OK, "Item status updated", order, {})
+    );
+  } catch (error) {
+    console.error(error);
+    return res.status(HTTP_STATUS.INTERNAL_SERVER_ERROR).json(
+      new apiResponse(HTTP_STATUS.INTERNAL_SERVER_ERROR, responseMessage?.internalServerError, {}, error)
+    );
+  }
+};
+
 
 
 

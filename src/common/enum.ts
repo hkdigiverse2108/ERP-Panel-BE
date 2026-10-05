@@ -243,6 +243,16 @@ export const POS_ORDER_STATUS = {
 export const POS_ORDER_TYPE = {
   WALK_IN: "walk_in",
   DELIVERY: "delivery",
+  DINE_IN: "dine_in",
+  TAKEAWAY: "takeaway",
+} as const;
+
+export const KOT_STATUS = {
+  PENDING: "pending",
+  PREPARING: "preparing",
+  READY: "ready",
+  DELIVERED: "delivered",
+  CANCELLED: "cancelled",
 } as const;
 
 export const PAY_LATER_STATUS = {

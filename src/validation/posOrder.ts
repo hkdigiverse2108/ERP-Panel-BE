@@ -1,6 +1,6 @@
 import Joi from "joi";
 import { baseApiSchema, objectId } from "./common";
-import { DISCOUNT_MODE, PAYMENT_MODE, POS_ORDER_STATUS, POS_ORDER_TYPE, POS_PAYMENT_METHOD, POS_PAYMENT_STATUS, REDEEM_CREDIT_TYPE } from "../common";
+import { DISCOUNT_MODE, KOT_STATUS, PAYMENT_MODE, POS_ORDER_STATUS, POS_ORDER_TYPE, POS_PAYMENT_METHOD, POS_PAYMENT_STATUS, REDEEM_CREDIT_TYPE } from "../common";
 
 const multiplePaymentSchema = Joi.object({
   amount: Joi.number().min(0).required(),
@@ -31,6 +31,8 @@ const posOrderItemSchema = Joi.object({
   additionalDiscountAmount: Joi.number().min(0).default(0),
   unitCost: Joi.number().min(0).required(),
   netAmount: Joi.number().min(0).required(),
+  isPrepared: Joi.boolean().default(false).optional(),
+  notes: Joi.string().optional().allow("", null),
 });
 
 export const addPosOrderSchema = Joi.object({
@@ -38,6 +40,12 @@ export const addPosOrderSchema = Joi.object({
   orderType: Joi.string()
     .valid(...Object.values(POS_ORDER_TYPE))
     .default(POS_ORDER_TYPE.WALK_IN),
+  tokenNumber: Joi.number().optional().allow(null),
+  kotStatus: Joi.string()
+    .valid(...Object.values(KOT_STATUS))
+    .optional(),
+  tableNumber: Joi.string().optional().allow("", null),
+  cookingNotes: Joi.string().optional().allow("", null),
   salesManId: objectId().required(),
   items: Joi.array().items(posOrderItemSchema).min(1).required(),
   additionalCharges: Joi.array().items(posAdditionalChargeSchema).default([]).optional(),
@@ -222,4 +230,15 @@ export const getCombinedPaymentsSchema = Joi.object().keys({
   startDate: Joi.date().optional(),
   endDate: Joi.date().optional(),
   locationId: objectId().optional().allow("", null),
+});
+
+export const updateKotStatusSchema = Joi.object().keys({
+  kotStatus: Joi.string()
+    .valid(...Object.values(KOT_STATUS))
+    .required(),
+});
+
+export const updateKotItemStatusSchema = Joi.object().keys({
+  itemIndex: Joi.number().min(0).required(),
+  isPrepared: Joi.boolean().required(),
 });

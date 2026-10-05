@@ -1,6 +1,6 @@
 import mongoose, { Schema } from "mongoose";
 import { baseSchemaFields, baseSchemaOptions } from "./base";
-import { PAY_LATER_STATUS, PAYMENT_MODE, POS_ORDER_STATUS, POS_ORDER_TYPE, POS_PAYMENT_METHOD, POS_PAYMENT_STATUS, REDEEM_CREDIT_MODEL, REDEEM_CREDIT_TYPE } from "../../common";
+import { KOT_STATUS, PAY_LATER_STATUS, PAYMENT_MODE, POS_ORDER_STATUS, POS_ORDER_TYPE, POS_PAYMENT_METHOD, POS_PAYMENT_STATUS, REDEEM_CREDIT_MODEL, REDEEM_CREDIT_TYPE } from "../../common";
 
 export const posMultiplePaymentSchema = new Schema(
   {
@@ -37,6 +37,8 @@ export const posItemSchema = new Schema(
     unitCost: { type: Number },
     netAmount: { type: Number },
     returnedQty: { type: Number, default: 0 },
+    isPrepared: { type: Boolean, default: false },
+    notes: { type: String, default: "" },
   },
   { _id: false },
 );
@@ -50,6 +52,13 @@ const posOrderSchema = new Schema(
     customerId: { type: Schema.Types.ObjectId, ref: "contact" },
     orderType: { type: String, enum: Object.values(POS_ORDER_TYPE), default: POS_ORDER_TYPE.WALK_IN },
     salesManId: { type: Schema.Types.ObjectId, ref: "user", default: null },
+
+    tokenNumber: { type: Number, default: 0, index: true },
+    kotStatus: { type: String, enum: Object.values(KOT_STATUS), default: KOT_STATUS.PENDING, index: true },
+    tableNumber: { type: String, default: null },
+    cookingNotes: { type: String, default: "" },
+    kotPreparedAt: { type: Date, default: null },
+    kotDeliveredAt: { type: Date, default: null },
 
     items: [posItemSchema],
 

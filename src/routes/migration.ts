@@ -128,4 +128,108 @@ router.post("/seed-whatsapp-module", async (req: any, res: any) => {
   }
 });
 
+router.post("/seed-kot-module", async (req: any, res: any) => {
+  reqInfo(req);
+  try {
+    const { user } = req.headers;
+    if (user?.userType !== USER_TYPES.SUPER_ADMIN && process.env.NODE_ENV !== "development") {
+      return res.status(HTTP_STATUS.FORBIDDEN).json(new apiResponse(HTTP_STATUS.FORBIDDEN, "Access Denied", {}, {}));
+    }
+
+    const posParent = await getFirstMatch(moduleModel, { tabName: "pos", isDeleted: false }, {}, {});
+    if (!posParent) {
+      return res.status(HTTP_STATUS.NOT_FOUND).json(new apiResponse(HTTP_STATUS.NOT_FOUND, "POS parent module not found.", {}, {}));
+    }
+
+    const existing = await getFirstMatch(moduleModel, { tabName: "kot", parentId: posParent._id, isDeleted: false }, {}, {});
+    if (existing) {
+      return res.status(HTTP_STATUS.OK).json(new apiResponse(HTTP_STATUS.OK, "KOT module already seeded", existing, {}));
+    }
+
+    const moduleData = {
+      tabName: "kot",
+      displayName: "Kitchen Display (KOT)",
+      tabUrl: "/pos/kot",
+      parentId: posParent._id,
+      number: 5,
+      hasView: true,
+      hasAdd: true,
+      hasEdit: true,
+      hasDelete: true,
+      default: true,
+      isActive: true,
+      isDeleted: false,
+    };
+
+    const response = await moduleModel.create(moduleData);
+
+    const admins = await getData(userModel, { userType: { $in: [USER_TYPES.SUPER_ADMIN, USER_TYPES.ADMIN] }, isDeleted: false }, { _id: 1 }, {});
+    for (const admin of admins) {
+      await updateData(
+        permissionModel,
+        { userId: admin._id, moduleId: response._id },
+        { moduleId: response._id, userId: admin._id, view: true, add: true, edit: true, delete: true },
+        { upsert: true },
+      );
+    }
+
+    return res.status(HTTP_STATUS.OK).json(new apiResponse(HTTP_STATUS.OK, "KOT module seeded successfully", response, {}));
+  } catch (error: any) {
+    console.error("Seed KOT Module Error:", error);
+    return res.status(HTTP_STATUS.INTERNAL_SERVER_ERROR).json(new apiResponse(HTTP_STATUS.INTERNAL_SERVER_ERROR, error.message, {}, {}));
+  }
+});
+
+router.post("/seed-festival-module", async (req: any, res: any) => {
+  reqInfo(req);
+  try {
+    const { user } = req.headers;
+    if (user?.userType !== USER_TYPES.SUPER_ADMIN && process.env.NODE_ENV !== "development") {
+      return res.status(HTTP_STATUS.FORBIDDEN).json(new apiResponse(HTTP_STATUS.FORBIDDEN, "Access Denied", {}, {}));
+    }
+
+    const posParent = await getFirstMatch(moduleModel, { tabName: "pos", isDeleted: false }, {}, {});
+    if (!posParent) {
+      return res.status(HTTP_STATUS.NOT_FOUND).json(new apiResponse(HTTP_STATUS.NOT_FOUND, "POS parent module not found.", {}, {}));
+    }
+
+    const existing = await getFirstMatch(moduleModel, { tabName: "festival analytics", parentId: posParent._id, isDeleted: false }, {}, {});
+    if (existing) {
+      return res.status(HTTP_STATUS.OK).json(new apiResponse(HTTP_STATUS.OK, "Festival module already seeded", existing, {}));
+    }
+
+    const moduleData = {
+      tabName: "festival analytics",
+      displayName: "Festival Analytics",
+      tabUrl: "/pos/festival-analytics",
+      parentId: posParent._id,
+      number: 6,
+      hasView: true,
+      hasAdd: true,
+      hasEdit: true,
+      hasDelete: true,
+      default: true,
+      isActive: true,
+      isDeleted: false,
+    };
+
+    const response = await moduleModel.create(moduleData);
+
+    const admins = await getData(userModel, { userType: { $in: [USER_TYPES.SUPER_ADMIN, USER_TYPES.ADMIN] }, isDeleted: false }, { _id: 1 }, {});
+    for (const admin of admins) {
+      await updateData(
+        permissionModel,
+        { userId: admin._id, moduleId: response._id },
+        { moduleId: response._id, userId: admin._id, view: true, add: true, edit: true, delete: true, isActive: true, isDeleted: false },
+        { upsert: true },
+      );
+    }
+
+    return res.status(HTTP_STATUS.OK).json(new apiResponse(HTTP_STATUS.OK, "Festival Analytics module seeded successfully", response, {}));
+  } catch (error: any) {
+    console.error("Seed Festival Module Error:", error);
+    return res.status(HTTP_STATUS.INTERNAL_SERVER_ERROR).json(new apiResponse(HTTP_STATUS.INTERNAL_SERVER_ERROR, error.message, {}, {}));
+  }
+});
+
 export default router;
