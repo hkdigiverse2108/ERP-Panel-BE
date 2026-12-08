@@ -13,12 +13,13 @@ import { initCronJobs } from "./helper";
 
 const app = express();
 
-app.use("/public", express.static(path.join(__dirname, "..", "..", "public")));
+const publicDirectory = path.join(process.cwd(), "public");
+app.use("/public", express.static(publicDirectory));
+app.use(express.static(publicDirectory));
 
 app.use(cors());
 app.use(express.json({ limit: "100mb" }));
 app.use(bodyParser.urlencoded({ extended: true, limit: "100mb" }));
-app.use(express.static(path.join(__dirname, "public")));
 
 connectDb();
 initCronJobs();

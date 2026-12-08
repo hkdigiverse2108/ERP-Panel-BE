@@ -4,6 +4,7 @@ import fs from "fs";
 import { apiResponse, HTTP_STATUS } from "../../common";
 import { reqInfo, responseMessage } from "../../helper";
 import { deleteImageSchema } from "../../validation";
+import { companyModel } from "../../database";
 
 export const uploadFile = async (req, res) => {
   reqInfo(req);
@@ -49,6 +50,28 @@ export const deleteUploadedFile = async (req, res) => {
     if (error) res.status(HTTP_STATUS.BAD_REQUEST).json(new apiResponse(HTTP_STATUS.BAD_REQUEST, error?.details[0].message, {}, {}));
 
     const { fileUrl } = value;
+
+    // Check if the file is currently used as company logo or branding assets
+    const isUsedInCompany = await companyModel.findOne({
+      isDeleted: false,
+      $or: [
+        { logo: fileUrl },
+        { waterMark: fileUrl },
+        { reportFormatLogo: fileUrl },
+        { authorizedSignature: fileUrl },
+      ],
+    });
+
+    if (isUsedInCompany) {
+      return res.status(HTTP_STATUS.CONFLICT).json(
+        new apiResponse(
+          HTTP_STATUS.CONFLICT,
+          "This image is currently used as company logo/assets and cannot be deleted.",
+          {},
+          {}
+        )
+      );
+    }
 
     const parsedUrl = url.parse(fileUrl);
     const pathParts = (parsedUrl.pathname || "").split("/").filter(Boolean);

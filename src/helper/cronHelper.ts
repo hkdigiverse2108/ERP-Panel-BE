@@ -1,7 +1,7 @@
 // import * as cron from "cron";
 import { CronJob } from "cron";
-import { companyModel, couponModel, discountModel, notificationModel, PrefixModel, productModel, stockModel } from "../database";
-import { COUPON_STATUS, DISCOUNT_STATUS, SOCKET_EVENTS, SOCKET_TYPE } from "../common";
+import { companyModel, couponModel, discountModel, notificationModel, PosOrderModel, PrefixModel, productModel, stockModel } from "../database";
+import { COUPON_STATUS, DISCOUNT_STATUS, POS_ORDER_STATUS, SOCKET_EVENTS, SOCKET_TYPE } from "../common";
 import { sendNotification } from "./socket";
 
 const ObjectId = require("mongoose").Types.ObjectId;
@@ -328,6 +328,71 @@ export const checkOutOfStock = async () => {
 };
 
 // ─────────────────────────────────────────────────────────────────────────────
+// 4. Orders Due Tomorrow Notification Check (1 day before delivery date)
+// ─────────────────────────────────────────────────────────────────────────────
+export const checkOrdersDueTomorrow = async () => {
+  try {
+    const now = new Date();
+    const tomorrowStart = new Date(now);
+    tomorrowStart.setDate(tomorrowStart.getDate() + 1);
+    tomorrowStart.setHours(0, 0, 0, 0);
+
+    const tomorrowEnd = new Date(tomorrowStart);
+    tomorrowEnd.setHours(23, 59, 59, 999);
+
+    const dueOrders: any[] = await PosOrderModel.find({
+      isDeleted: false,
+      status: { $ne: POS_ORDER_STATUS.COMPLETED },
+      "payLater.dueDate": { $gte: tomorrowStart, $lte: tomorrowEnd },
+    }).populate("customerId", "firstName lastName phoneNo");
+
+    if (!dueOrders.length) return;
+
+    const startOfToday = new Date();
+    startOfToday.setHours(0, 0, 0, 0);
+
+    for (const order of dueOrders) {
+      const branchId = String(order.branchId);
+      const orderId = String(order._id);
+
+      const alreadyNotified = await notificationModel.findOne({
+        branchId,
+        eventType: SOCKET_EVENTS.ORDER_DUE_ALERT,
+        "meta.orderId": orderId,
+        createdAt: { $gte: startOfToday },
+      });
+
+      if (alreadyNotified) continue;
+
+      const customer: any = order.customerId;
+      const customerName = customer
+        ? `${customer.firstName || ""} ${customer.lastName || ""}`.trim()
+        : "Walk-In Customer";
+
+      await sendNotification({
+        companyId: order.companyId,
+        branchId: order.branchId,
+        title: "Order Due Tomorrow",
+        message: `Order #${order.orderNo} for ${customerName} is scheduled for delivery tomorrow (Due: ₹${order.dueAmount || order.totalAmount})`,
+        eventType: SOCKET_EVENTS.ORDER_DUE_ALERT,
+        meta: {
+          type: SOCKET_TYPE.ORDER,
+          orderId,
+          orderNo: order.orderNo,
+          customerName,
+          dueDate: order.payLater?.dueDate,
+          dueAmount: order.dueAmount,
+        },
+      });
+    }
+
+    console.log(`[CRON] Order delivery due check completed at ${now.toISOString()}`);
+  } catch (error) {
+    console.error("[CRON] Error checking orders due tomorrow:", error);
+  }
+};
+
+// ─────────────────────────────────────────────────────────────────────────────
 
 export const initCronJobs = () => {
   // check every 1 hour
@@ -362,4 +427,9 @@ export const initCronJobs = () => {
   // const outOfStockCron = new CronJob("* * * * *", checkOutOfStock);
   outOfStockCron.start();
   console.log("[CRON] Out-of-stock check cron job initialized (runs daily at 12:00 AM)");
+
+  // Orders Delivery Due Tomorrow: runs daily at 8:00 AM (and checks for tomorrow's deliveries)
+  const orderDueCron = new CronJob("0 8 * * *", checkOrdersDueTomorrow);
+  orderDueCron.start();
+  console.log("[CRON] Order delivery due check cron job initialized (runs daily at 8:00 AM)");
 };
