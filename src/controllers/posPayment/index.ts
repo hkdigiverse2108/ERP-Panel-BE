@@ -1,5 +1,5 @@
-import { POS_CREDIT_NOTE_STATUS, SUPPLIER_PAYMENT_STATUS, PURCHASE_DEBIT_NOTE_STATUS, INVOICE_PAYMENT_STATUS } from './../../common/enum';
-import { PosPaymentModel, PosOrderModel, contactModel, PosCashRegisterModel, taxModel, supplierBillModel, posCreditNoteModel, InvoiceModel, salesCreditNoteModel } from "../../database";
+import { POS_CREDIT_NOTE_STATUS, SUPPLIER_PAYMENT_STATUS, PURCHASE_DEBIT_NOTE_STATUS, INVOICE_PAYMENT_STATUS, SALES_ORDER_STATUS } from './../../common/enum';
+import { PosPaymentModel, PosOrderModel, contactModel, PosCashRegisterModel, taxModel, supplierBillModel, posCreditNoteModel, InvoiceModel, salesCreditNoteModel, SalesOrderModel } from "../../database";
 import { apiResponse, HTTP_STATUS, PAY_LATER_STATUS, POS_ORDER_STATUS, POS_PAYMENT_STATUS, POS_PAYMENT_TYPE, POS_VOUCHER_TYPE, CASH_REGISTER_STATUS, PREFIX_MODULES } from "../../common";
 import { checkBranch, checkCompany, checkIdExist, countData, createOne, getDataWithSorting, getFirstMatch, reqInfo, updateData, responseMessage, applyDateFilter, getAndIncrementPrefix, handleIncludeId } from "../../helper";
 import { addPosPaymentSchema, editPosPaymentSchema, getPosPaymentSchema, deletePosPaymentSchema, pendingPaymentDropDownSchema, pendingCreditDropDownSchema } from "../../validation";
@@ -94,9 +94,10 @@ export const addPosPayment = async (req, res) => {
           return res.status(HTTP_STATUS.NOT_FOUND).json(new apiResponse(HTTP_STATUS.NOT_FOUND, responseMessage?.getDataNotFound("Invoice"), {}, {}));
         }
 
-        invoice.paidAmount = (invoice.paidAmount || 0) + value.amount;
+        const settled = Number(value.amount || 0) + Number(value.kasar || 0);
+        invoice.paidAmount = Number(((invoice.paidAmount || 0) + settled).toFixed(2));
         const totalAmount = invoice.transactionSummary?.netAmount || 0;
-        invoice.balanceAmount = Math.max(0, totalAmount - invoice.paidAmount);
+        invoice.balanceAmount = Math.max(0, Number((totalAmount - invoice.paidAmount).toFixed(2)));
 
         if (invoice.balanceAmount <= 0) {
           invoice.paymentStatus = INVOICE_PAYMENT_STATUS.PAID;
@@ -107,6 +108,28 @@ export const addPosPayment = async (req, res) => {
           invoice.paymentStatus = INVOICE_PAYMENT_STATUS.UNPAID;
         }
         await updateData(InvoiceModel, { _id: value.invoiceId }, invoice, {});
+      }
+
+      if (value.salesOrderId) {
+        const salesOrder = await getFirstMatch(SalesOrderModel, { _id: value.salesOrderId, isDeleted: false }, {}, {});
+        if (!salesOrder) {
+          return res.status(HTTP_STATUS.NOT_FOUND).json(new apiResponse(HTTP_STATUS.NOT_FOUND, responseMessage?.getDataNotFound("Sales Order"), {}, {}));
+        }
+
+        const settled = Number(value.amount || 0) + Number(value.kasar || 0);
+        salesOrder.paidAmount = Number(((salesOrder.paidAmount || 0) + settled).toFixed(2));
+        const totalAmount = salesOrder.transactionSummary?.netAmount || 0;
+        salesOrder.balanceAmount = Math.max(0, Number((totalAmount - salesOrder.paidAmount).toFixed(2)));
+
+        if (salesOrder.balanceAmount <= 0) {
+          salesOrder.paymentStatus = INVOICE_PAYMENT_STATUS.PAID;
+          salesOrder.balanceAmount = 0;
+        } else if (salesOrder.paidAmount > 0) {
+          salesOrder.paymentStatus = INVOICE_PAYMENT_STATUS.PARTIAL;
+        } else {
+          salesOrder.paymentStatus = INVOICE_PAYMENT_STATUS.UNPAID;
+        }
+        await updateData(SalesOrderModel, { _id: value.salesOrderId }, salesOrder, {});
       }
     }
 
@@ -272,9 +295,11 @@ export const editPosPayment = async (req, res) => {
       if (invoiceId) {
         const invoice = await getFirstMatch(InvoiceModel, { _id: invoiceId, isDeleted: false }, {}, {});
         if (invoice) {
-          invoice.paidAmount = (invoice.paidAmount || 0) - (isExist.amount || 0) + amount;
+          const oldSettled = (isExist.amount || 0) + (isExist.kasar || 0);
+          const newSettled = (amount || 0) + (value.kasar !== undefined ? value.kasar : isExist.kasar || 0);
+          invoice.paidAmount = Math.max(0, Number(((invoice.paidAmount || 0) - oldSettled + newSettled).toFixed(2)));
           const totalAmount = invoice.transactionSummary?.netAmount || 0;
-          invoice.balanceAmount = Math.max(0, totalAmount - invoice.paidAmount);
+          invoice.balanceAmount = Math.max(0, Number((totalAmount - invoice.paidAmount).toFixed(2)));
 
           if (invoice.balanceAmount <= 0) {
             invoice.paymentStatus = INVOICE_PAYMENT_STATUS.PAID;
@@ -285,6 +310,28 @@ export const editPosPayment = async (req, res) => {
             invoice.paymentStatus = INVOICE_PAYMENT_STATUS.UNPAID;
           }
           await updateData(InvoiceModel, { _id: invoiceId }, invoice, {});
+        }
+      }
+
+      const salesOrderId = value.salesOrderId || isExist.salesOrderId;
+      if (salesOrderId) {
+        const salesOrder = await getFirstMatch(SalesOrderModel, { _id: salesOrderId, isDeleted: false }, {}, {});
+        if (salesOrder) {
+          const oldSettled = (isExist.amount || 0) + (isExist.kasar || 0);
+          const newSettled = (amount || 0) + (value.kasar !== undefined ? value.kasar : isExist.kasar || 0);
+          salesOrder.paidAmount = Math.max(0, Number(((salesOrder.paidAmount || 0) - oldSettled + newSettled).toFixed(2)));
+          const totalAmount = salesOrder.transactionSummary?.netAmount || 0;
+          salesOrder.balanceAmount = Math.max(0, Number((totalAmount - salesOrder.paidAmount).toFixed(2)));
+
+          if (salesOrder.balanceAmount <= 0) {
+            salesOrder.paymentStatus = INVOICE_PAYMENT_STATUS.PAID;
+            salesOrder.balanceAmount = 0;
+          } else if (salesOrder.paidAmount > 0) {
+            salesOrder.paymentStatus = INVOICE_PAYMENT_STATUS.PARTIAL;
+          } else {
+            salesOrder.paymentStatus = INVOICE_PAYMENT_STATUS.UNPAID;
+          }
+          await updateData(SalesOrderModel, { _id: salesOrderId }, salesOrder, {});
         }
       }
     }
@@ -507,9 +554,10 @@ export const deletePosPayment = async (req, res) => {
       if (isExist.invoiceId) {
         const invoice = await getFirstMatch(InvoiceModel, { _id: isExist.invoiceId, isDeleted: false }, {}, {});
         if (invoice) {
-          invoice.paidAmount = (invoice.paidAmount || 0) - (isExist.amount || 0);
+          const oldSettled = (isExist.amount || 0) + (isExist.kasar || 0);
+          invoice.paidAmount = Math.max(0, Number(((invoice.paidAmount || 0) - oldSettled).toFixed(2)));
           const totalAmount = invoice.transactionSummary?.netAmount || 0;
-          invoice.balanceAmount = Math.max(0, totalAmount - invoice.paidAmount);
+          invoice.balanceAmount = Math.max(0, Number((totalAmount - invoice.paidAmount).toFixed(2)));
 
           if (invoice.balanceAmount <= 0) {
             invoice.paymentStatus = INVOICE_PAYMENT_STATUS.PAID;
@@ -520,6 +568,26 @@ export const deletePosPayment = async (req, res) => {
             invoice.paymentStatus = INVOICE_PAYMENT_STATUS.UNPAID;
           }
           await updateData(InvoiceModel, { _id: isExist.invoiceId }, invoice, {});
+        }
+      }
+
+      if (isExist.salesOrderId) {
+        const salesOrder = await getFirstMatch(SalesOrderModel, { _id: isExist.salesOrderId, isDeleted: false }, {}, {});
+        if (salesOrder) {
+          const oldSettled = (isExist.amount || 0) + (isExist.kasar || 0);
+          salesOrder.paidAmount = Math.max(0, Number(((salesOrder.paidAmount || 0) - oldSettled).toFixed(2)));
+          const totalAmount = salesOrder.transactionSummary?.netAmount || 0;
+          salesOrder.balanceAmount = Math.max(0, Number((totalAmount - salesOrder.paidAmount).toFixed(2)));
+
+          if (salesOrder.balanceAmount <= 0) {
+            salesOrder.paymentStatus = INVOICE_PAYMENT_STATUS.PAID;
+            salesOrder.balanceAmount = 0;
+          } else if (salesOrder.paidAmount > 0) {
+            salesOrder.paymentStatus = INVOICE_PAYMENT_STATUS.PARTIAL;
+          } else {
+            salesOrder.paymentStatus = INVOICE_PAYMENT_STATUS.UNPAID;
+          }
+          await updateData(SalesOrderModel, { _id: isExist.salesOrderId }, salesOrder, {});
         }
       }
     }
@@ -638,6 +706,24 @@ export const getPendingPaymentDropdown = async (req, res) => {
 
     const invoices = await InvoiceModel.find(invSearchCriteria).select("invoiceNo paidAmount balanceAmount customerId").lean();
 
+    // Now for pending Sales Orders (before invoice is created)
+    const soCriteria: any = {
+      isDeleted: false,
+      status: SALES_ORDER_STATUS.PENDING,
+      paymentStatus: { $in: [INVOICE_PAYMENT_STATUS.UNPAID, INVOICE_PAYMENT_STATUS.PARTIAL] }
+    };
+    if (companyId) soCriteria.companyId = companyId;
+    if (branchId) soCriteria.branchId = branchId;
+    if (value.customerId) soCriteria.customerId = value.customerId;
+
+    let soSearchCriteria: any = { ...soCriteria };
+    if (value.search) {
+      soSearchCriteria.salesOrderNo = { $regex: value.search, $options: "i" };
+    }
+    soSearchCriteria = handleIncludeId(soSearchCriteria, value.includeId);
+
+    const salesOrders = await SalesOrderModel.find(soSearchCriteria).select("salesOrderNo paidAmount balanceAmount transactionSummary customerId").lean();
+
     const response = [
       ...posOrders.map(o => ({
         _id: o._id,
@@ -656,6 +742,15 @@ export const getPendingPaymentDropdown = async (req, res) => {
         paidAmount: i.paidAmount || 0,
         balanceAmount: i.balanceAmount || 0,
         customerId: i.customerId
+      })),
+      ...salesOrders.map(so => ({
+        _id: so._id,
+        name: `${so.salesOrderNo} (Sales Order)`,
+        docNo: so.salesOrderNo,
+        docType: "SALES_ORDER",
+        paidAmount: so.paidAmount || 0,
+        balanceAmount: so.balanceAmount ?? (so.transactionSummary?.netAmount || 0),
+        customerId: so.customerId
       }))
     ];
 

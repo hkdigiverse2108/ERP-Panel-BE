@@ -31,4 +31,10 @@ export interface IEstimate extends ISalesDocument {
 export interface ISalesOrder extends ISalesDocument {
   salesOrderNo: string;
   selectedEstimateId?: Schema.Types.ObjectId;
+  advanceAmount?: number;
+  paidAmount?: number;
+  balanceAmount?: number;
+  paymentStatus?: string;
+  paymentMode?: string;
+  bankId?: Schema.Types.ObjectId;
 }

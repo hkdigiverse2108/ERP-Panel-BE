@@ -1,7 +1,7 @@
 // import * as cron from "cron";
 import { CronJob } from "cron";
-import { companyModel, couponModel, discountModel, notificationModel, PosOrderModel, PrefixModel, productModel, stockModel } from "../database";
-import { COUPON_STATUS, DISCOUNT_STATUS, POS_ORDER_STATUS, SOCKET_EVENTS, SOCKET_TYPE } from "../common";
+import { companyModel, couponModel, discountModel, notificationModel, PosOrderModel, PrefixModel, productModel, SalesOrderModel, stockModel } from "../database";
+import { COUPON_STATUS, DISCOUNT_STATUS, POS_ORDER_STATUS, SALES_ORDER_STATUS, SOCKET_EVENTS, SOCKET_TYPE } from "../common";
 import { sendNotification } from "./socket";
 
 const ObjectId = require("mongoose").Types.ObjectId;
@@ -346,8 +346,6 @@ export const checkOrdersDueTomorrow = async () => {
       "payLater.dueDate": { $gte: tomorrowStart, $lte: tomorrowEnd },
     }).populate("customerId", "firstName lastName phoneNo");
 
-    if (!dueOrders.length) return;
-
     const startOfToday = new Date();
     startOfToday.setHours(0, 0, 0, 0);
 
@@ -382,6 +380,49 @@ export const checkOrdersDueTomorrow = async () => {
           customerName,
           dueDate: order.payLater?.dueDate,
           dueAmount: order.dueAmount,
+        },
+      });
+    }
+
+    // Check Sales Orders with dueDate tomorrow
+    const dueSalesOrders: any[] = await SalesOrderModel.find({
+      isDeleted: false,
+      status: SALES_ORDER_STATUS.PENDING,
+      dueDate: { $gte: tomorrowStart, $lte: tomorrowEnd },
+    }).populate("customerId", "firstName lastName companyName phoneNo");
+
+    for (const so of dueSalesOrders) {
+      const branchId = String(so.branchId);
+      const salesOrderId = String(so._id);
+
+      const alreadyNotified = await notificationModel.findOne({
+        branchId,
+        eventType: SOCKET_EVENTS.ORDER_DUE_ALERT,
+        "meta.salesOrderId": salesOrderId,
+        createdAt: { $gte: startOfToday },
+      });
+
+      if (alreadyNotified) continue;
+
+      const customer: any = so.customerId;
+      const customerName = customer
+        ? customer.companyName || `${customer.firstName || ""} ${customer.lastName || ""}`.trim()
+        : "Customer";
+      const dueAmt = Number(so.balanceAmount ?? so.transactionSummary?.netAmount ?? 0);
+
+      await sendNotification({
+        companyId: so.companyId,
+        branchId: so.branchId,
+        title: "Sales Order Due Tomorrow",
+        message: `Sales Order #${so.salesOrderNo} for ${customerName} is due tomorrow (Due: ₹${dueAmt.toFixed(2)})`,
+        eventType: SOCKET_EVENTS.ORDER_DUE_ALERT,
+        meta: {
+          type: SOCKET_TYPE.SALES_ORDER,
+          salesOrderId,
+          salesOrderNo: so.salesOrderNo,
+          customerName,
+          dueDate: so.dueDate,
+          dueAmount: dueAmt,
         },
       });
     }

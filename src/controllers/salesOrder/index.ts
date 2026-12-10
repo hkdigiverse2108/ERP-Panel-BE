@@ -1,9 +1,23 @@
-import { apiResponse, ESTIMATE_STATUS, HTTP_STATUS, SALES_ORDER_STATUS, PREFIX_MODULES } from "../../common";
-import { contactModel, SalesOrderModel, productModel, taxModel, uomModel, termsConditionModel, additionalChargeModel, EstimateModel, userModel } from "../../database";
+import { apiResponse, CASH_REGISTER_STATUS, ESTIMATE_STATUS, HTTP_STATUS, INVOICE_PAYMENT_STATUS, PAYMENT_MODE, POS_PAYMENT_TYPE, POS_VOUCHER_TYPE, PREFIX_MODULES, SALES_ORDER_STATUS } from "../../common";
+import { contactModel, SalesOrderModel, productModel, taxModel, uomModel, termsConditionModel, additionalChargeModel, EstimateModel, userModel, PosPaymentModel, PosCashRegisterModel } from "../../database";
 import { applyDateFilter, checkBranch, checkCompany, checkIdExist, countData, createOne, getAndIncrementPrefix, getDataWithSorting, getFirstMatch, handleIncludeId, reqInfo, responseMessage, updateData } from "../../helper";
 import { addSalesOrderSchema, deleteSalesOrderSchema, editSalesOrderSchema, getSalesOrderSchema } from "../../validation";
 
 const ObjectId = require("mongoose").Types.ObjectId;
+
+const computeSalesOrderPayment = (netAmount: number, rawAdvance?: number, extraPaid: number = 0) => {
+  const net = Math.max(0, Number(netAmount || 0));
+  const advance = Math.max(0, Number(rawAdvance || 0));
+  const paidAmount = Number((advance + Math.max(0, Number(extraPaid || 0))).toFixed(2));
+  const balanceAmount = Math.max(0, Number((net - paidAmount).toFixed(2)));
+  let paymentStatus: string = INVOICE_PAYMENT_STATUS.UNPAID;
+  if (paidAmount > 0 && balanceAmount <= 0) {
+    paymentStatus = INVOICE_PAYMENT_STATUS.PAID;
+  } else if (paidAmount > 0) {
+    paymentStatus = INVOICE_PAYMENT_STATUS.PARTIAL;
+  }
+  return { advanceAmount: advance, paidAmount, balanceAmount, paymentStatus };
+};
 
 export const addSalesOrder = async (req, res) => {
   reqInfo(req);
@@ -90,10 +104,54 @@ export const addSalesOrder = async (req, res) => {
     value.createdBy = user?._id || null;
     value.updatedBy = user?._id || null;
 
+    const netAmount = Number(value.transactionSummary?.netAmount || 0);
+    const advanceAmt = Number(value.advanceAmount ?? value.paidAmount ?? 0);
+    const paymentComputed = computeSalesOrderPayment(netAmount, advanceAmt);
+    Object.assign(value, paymentComputed);
+    if (!value.paymentMode) value.paymentMode = PAYMENT_MODE.CASH;
+    if (value.paymentMode === PAYMENT_MODE.CASH) delete value.bankId;
+
     const response = await createOne(SalesOrderModel, value);
 
     if (!response) {
       return res.status(HTTP_STATUS.NOT_IMPLEMENTED).json(new apiResponse(HTTP_STATUS.NOT_IMPLEMENTED, responseMessage?.addDataError, {}, {}));
+    }
+
+    // Create advance Receipt (PosPayment) if advanceAmount > 0
+    if (paymentComputed.advanceAmount > 0) {
+      const openRegister = await getFirstMatch(
+        PosCashRegisterModel,
+        { branchId: response.branchId, status: CASH_REGISTER_STATUS.OPEN, isDeleted: false },
+        {},
+        {},
+      );
+      const paymentNo = await getAndIncrementPrefix({
+        branchId: response.branchId,
+        companyId: response.companyId,
+        prefixType: PREFIX_MODULES.POS_PAYMENT,
+        model: PosPaymentModel,
+        fieldName: "paymentNo",
+      });
+      await createOne(PosPaymentModel, {
+        paymentNo,
+        voucherType: POS_VOUCHER_TYPE.SALES,
+        paymentType: POS_PAYMENT_TYPE.ADVANCE,
+        partyId: response.customerId,
+        salesOrderId: response._id,
+        posCashRegisterId: openRegister?._id || null,
+        paymentMode: response.paymentMode || PAYMENT_MODE.CASH,
+        ...(response.paymentMode !== PAYMENT_MODE.CASH && response.bankId ? { bankId: response.bankId } : {}),
+        totalAmount: netAmount,
+        paidAmount: paymentComputed.advanceAmount,
+        pendingAmount: paymentComputed.balanceAmount,
+        amount: paymentComputed.advanceAmount,
+        date: response.date || new Date(),
+        remark: `Advance payment for Sales Order ${response.salesOrderNo}`,
+        companyId: response.companyId,
+        branchId: response.branchId,
+        createdBy: user?._id || null,
+        updatedBy: user?._id || null,
+      });
     }
 
     // Update the estimate status if sales order is created from an estimate
@@ -192,10 +250,77 @@ export const editSalesOrder = async (req, res) => {
 
     value.updatedBy = user?._id || null;
 
+    const existingAgainstReceipts = await PosPaymentModel.find({
+      salesOrderId: isExist._id,
+      paymentType: POS_PAYMENT_TYPE.AGAINST_BILL,
+      isDeleted: false,
+    }).lean();
+    const extraPaid = existingAgainstReceipts.reduce((sum: number, p: any) => sum + Number(p.amount || 0) + Number(p.kasar || 0), 0);
+
+    const netAmount = Number(value.transactionSummary?.netAmount ?? isExist.transactionSummary?.netAmount ?? 0);
+    const advanceAmt = Number(value.advanceAmount !== undefined ? value.advanceAmount : isExist.advanceAmount || 0);
+    const paymentComputed = computeSalesOrderPayment(netAmount, advanceAmt, extraPaid);
+    Object.assign(value, paymentComputed);
+    if (value.paymentMode === PAYMENT_MODE.CASH) {
+      value.bankId = null;
+    }
+
     const response = await updateData(SalesOrderModel, { _id: value?.salesOrderId }, value, {});
 
     if (!response) {
       return res.status(HTTP_STATUS.NOT_IMPLEMENTED).json(new apiResponse(HTTP_STATUS.NOT_IMPLEMENTED, responseMessage?.updateDataError("Sales Order"), {}, {}));
+    }
+
+    // Sync linked advance PosPayment record
+    const existingAdvancePayment = await getFirstMatch(
+      PosPaymentModel,
+      { salesOrderId: response._id, paymentType: POS_PAYMENT_TYPE.ADVANCE, isDeleted: false },
+      {},
+      {},
+    );
+    if (paymentComputed.advanceAmount > 0) {
+      const paymentPayload: any = {
+        partyId: response.customerId,
+        paymentMode: response.paymentMode || PAYMENT_MODE.CASH,
+        bankId: response.paymentMode !== PAYMENT_MODE.CASH ? response.bankId || null : null,
+        totalAmount: netAmount,
+        paidAmount: paymentComputed.advanceAmount,
+        pendingAmount: paymentComputed.balanceAmount,
+        amount: paymentComputed.advanceAmount,
+        date: response.date || new Date(),
+        updatedBy: user?._id || null,
+      };
+      if (existingAdvancePayment) {
+        await updateData(PosPaymentModel, { _id: existingAdvancePayment._id }, paymentPayload, {});
+      } else {
+        const openRegister = await getFirstMatch(
+          PosCashRegisterModel,
+          { branchId: response.branchId, status: CASH_REGISTER_STATUS.OPEN, isDeleted: false },
+          {},
+          {},
+        );
+        const paymentNo = await getAndIncrementPrefix({
+          branchId: response.branchId,
+          companyId: response.companyId,
+          prefixType: PREFIX_MODULES.POS_PAYMENT,
+          model: PosPaymentModel,
+          fieldName: "paymentNo",
+        });
+        await createOne(PosPaymentModel, {
+          ...paymentPayload,
+          paymentNo,
+          voucherType: POS_VOUCHER_TYPE.SALES,
+          paymentType: POS_PAYMENT_TYPE.ADVANCE,
+          salesOrderId: response._id,
+          posCashRegisterId: openRegister?._id || null,
+          remark: `Advance payment for Sales Order ${response.salesOrderNo}`,
+          companyId: response.companyId,
+          branchId: response.branchId,
+          createdBy: user?._id || null,
+        });
+      }
+    } else if (existingAdvancePayment) {
+      await updateData(PosPaymentModel, { _id: existingAdvancePayment._id }, { isDeleted: true, updatedBy: user?._id || null }, {});
     }
 
     return res.status(HTTP_STATUS.OK).json(new apiResponse(HTTP_STATUS.OK, responseMessage?.updateDataSuccess("Sales Order"), response, {}));
@@ -237,6 +362,12 @@ export const deleteSalesOrder = async (req, res) => {
     if (response.selectedEstimateId) {
       await updateData(EstimateModel, { _id: response.selectedEstimateId }, { status: ESTIMATE_STATUS.PENDING }, {});
     }
+
+    // Soft-delete any linked PosPayment records for this Sales Order
+    await PosPaymentModel.updateMany(
+      { salesOrderId: response._id, isDeleted: false },
+      { $set: { isDeleted: true, updatedBy: user?._id || null } },
+    );
 
     return res.status(HTTP_STATUS.OK).json(new apiResponse(HTTP_STATUS.OK, responseMessage?.deleteDataSuccess("Sales Order"), response, {}));
   } catch (error) {
@@ -565,7 +696,7 @@ export const getSalesOrderDropdown = async (req, res) => {
       ],
     };
 
-    const response = await getDataWithSorting(SalesOrderModel, criteria, { salesOrderNo: 1, date: 1, netAmount: 1, transactionSummary: 1, branchId: 1 }, options);
+    const response = await getDataWithSorting(SalesOrderModel, criteria, { salesOrderNo: 1, date: 1, netAmount: 1, transactionSummary: 1, branchId: 1, advanceAmount: 1, paidAmount: 1, balanceAmount: 1, paymentStatus: 1 }, options);
 
     const dropdownData = response.map((item) => ({
       _id: item._id,
@@ -573,6 +704,10 @@ export const getSalesOrderDropdown = async (req, res) => {
       salesOrderNo: item.salesOrderNo,
       date: item.date,
       netAmount: item.transactionSummary?.netAmount || 0,
+      advanceAmount: item.advanceAmount || 0,
+      paidAmount: item.paidAmount || 0,
+      balanceAmount: item.balanceAmount ?? (item.transactionSummary?.netAmount || 0),
+      paymentStatus: item.paymentStatus || INVOICE_PAYMENT_STATUS.UNPAID,
     }));
 
     return res.status(HTTP_STATUS.OK).json(new apiResponse(HTTP_STATUS.OK, responseMessage?.getDataSuccess("Sales Order Dropdown"), dropdownData, {}));

@@ -17,6 +17,7 @@ const posPaymentSchema = new mongoose.Schema(
     purchaseBillId: { type: mongoose.Schema.Types.ObjectId, ref: "supplier-bill" },
     posCreditNoteId: { type: mongoose.Schema.Types.ObjectId, ref: "pos-credit-note" },
     invoiceId: { type: mongoose.Schema.Types.ObjectId, ref: "invoice" },
+    salesOrderId: { type: mongoose.Schema.Types.ObjectId, ref: "sales-order" },
     salesCreditNoteId: { type: mongoose.Schema.Types.ObjectId, ref: "sales-credit-note" },
     bankId: { type: mongoose.Schema.Types.ObjectId, ref: "bank" },
 

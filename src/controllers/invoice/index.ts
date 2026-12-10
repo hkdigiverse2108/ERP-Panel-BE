@@ -104,18 +104,47 @@ export const addInvoice = async (req, res) => {
       value.transactionSummary.netAmount = (value.transactionSummary.grossAmount || 0) - (value.transactionSummary.discountAmount || 0) + (value.transactionSummary.taxAmount || 0) + (value.transactionSummary.roundOff || 0);
     }
 
-    // Calculate balance amount
-    value.balanceAmount = (value.transactionSummary.netAmount || 0) - (value.paidAmount || 0);
+    // Carry forward advance / paidAmount from linked Sales Orders (directly or via Delivery Challans)
+    const linkedSoIdSet = new Set<string>();
+    if (Array.isArray(value.salesOrderIds)) {
+      value.salesOrderIds.forEach((id: any) => id && linkedSoIdSet.add(id.toString()));
+    }
+    if (Array.isArray(value.deliveryChallanIds) && value.deliveryChallanIds.length > 0) {
+      const challans = await deliveryChallanModel
+        .find({ _id: { $in: value.deliveryChallanIds }, isDeleted: false })
+        .select("salesOrderIds")
+        .lean();
+      challans.forEach((dc: any) => {
+        if (Array.isArray(dc.salesOrderIds)) {
+          dc.salesOrderIds.forEach((soId: any) => soId && linkedSoIdSet.add(soId.toString()));
+        }
+      });
+    }
+
+    let carriedAdvance = 0;
+    if (linkedSoIdSet.size > 0) {
+      const linkedOrders = await SalesOrderModel.find({
+        _id: { $in: Array.from(linkedSoIdSet).map((id) => new ObjectId(id)) },
+        status: { $ne: SALES_ORDER_STATUS.INVOICE_CREATED },
+        isDeleted: false,
+      })
+        .select("paidAmount advanceAmount")
+        .lean();
+      carriedAdvance = linkedOrders.reduce((sum: number, so: any) => sum + Number(so.paidAmount ?? so.advanceAmount ?? 0), 0);
+    }
+
+    const totalNet = Number(value.transactionSummary.netAmount || 0);
+    const basePaid = Number(value.paidAmount || 0);
+    value.paidAmount = Number((basePaid + carriedAdvance).toFixed(2));
+    value.balanceAmount = Math.max(0, Number((totalNet - value.paidAmount).toFixed(2)));
 
     // Set payment status based on paid amount
-    if (!value.paymentStatus) {
-      if (value.paidAmount === 0) {
-        value.paymentStatus = "unpaid";
-      } else if (value.paidAmount >= value.transactionSummary.netAmount) {
-        value.paymentStatus = "paid";
-      } else {
-        value.paymentStatus = "partial";
-      }
+    if (value.paidAmount <= 0) {
+      value.paymentStatus = "unpaid";
+    } else if (value.balanceAmount <= 0) {
+      value.paymentStatus = "paid";
+    } else {
+      value.paymentStatus = "partial";
     }
 
     value.createdBy = user?._id || null;
@@ -277,17 +306,15 @@ export const editInvoice = async (req, res) => {
     }
 
     // Recalculate balance and payment status
-    const reqNetAmount = value.transactionSummary?.netAmount ?? isExist.transactionSummary?.netAmount ?? 0;
-    value.balanceAmount = reqNetAmount - (value.paidAmount !== undefined ? value.paidAmount : isExist.paidAmount);
-    if (value.paidAmount !== undefined) {
-      const paidAmt = value.paidAmount;
-      if (paidAmt === 0) {
-        value.paymentStatus = "unpaid";
-      } else if (paidAmt >= reqNetAmount) {
-        value.paymentStatus = "paid";
-      } else {
-        value.paymentStatus = "partial";
-      }
+    const reqNetAmount = Number(value.transactionSummary?.netAmount ?? isExist.transactionSummary?.netAmount ?? 0);
+    const paidAmt = Number(value.paidAmount !== undefined ? value.paidAmount : isExist.paidAmount || 0);
+    value.balanceAmount = Math.max(0, Number((reqNetAmount - paidAmt).toFixed(2)));
+    if (paidAmt <= 0) {
+      value.paymentStatus = "unpaid";
+    } else if (value.balanceAmount <= 0) {
+      value.paymentStatus = "paid";
+    } else {
+      value.paymentStatus = "partial";
     }
 
     value.updatedBy = user?._id || null;

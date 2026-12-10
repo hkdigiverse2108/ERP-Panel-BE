@@ -20,6 +20,7 @@ export const addPosPaymentSchema = Joi.object({
   purchaseBillId: objectId().optional(),
   posCreditNoteId: objectId().optional(),
   invoiceId: objectId().optional(),
+  salesOrderId: objectId().optional().allow("", null),
   salesCreditNoteId: objectId().optional(),
   // accountId reference removed
   bankId: objectId().optional(),
@@ -55,6 +56,7 @@ export const editPosPaymentSchema = Joi.object({
   purchaseBillId: objectId().optional(),
   posCreditNoteId: objectId().optional(),
   invoiceId: objectId().optional(),
+  salesOrderId: objectId().optional().allow("", null),
   salesCreditNoteId: objectId().optional(),
   // accountId reference removed
   bankId: objectId().optional(),

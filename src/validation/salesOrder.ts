@@ -6,7 +6,7 @@ import {
   commonShippingSchema,
   baseApiSchema,
 } from "./common";
-import { SALES_ORDER_STATUS, TAX_TYPE } from "../common";
+import { INVOICE_PAYMENT_STATUS, PAYMENT_MODE, SALES_ORDER_STATUS, TAX_TYPE } from "../common";
 
 const salesOrderItemSchema = Joi.object().keys({
   refId: objectId().optional().allow("", null), // Reference to estimate
@@ -51,6 +51,16 @@ export const addSalesOrderSchema = Joi.object().keys({
   shippingDetails: commonShippingSchema.optional(),
   notes: Joi.string().optional().allow("", null),
   reverseCharge: Joi.boolean().optional(),
+  advanceAmount: Joi.number().min(0).default(0).optional(),
+  paidAmount: Joi.number().min(0).optional(),
+  balanceAmount: Joi.number().min(0).optional(),
+  paymentStatus: Joi.string()
+    .valid(...Object.values(INVOICE_PAYMENT_STATUS))
+    .optional(),
+  paymentMode: Joi.string()
+    .valid(...Object.values(PAYMENT_MODE))
+    .optional(),
+  bankId: objectId().optional().allow("", null),
   ...baseApiSchema,
 });
 
@@ -80,6 +90,16 @@ export const editSalesOrderSchema = Joi.object().keys({
   shippingDetails: commonShippingSchema.optional(),
   notes: Joi.string().optional().allow("", null),
   reverseCharge: Joi.boolean().optional(),
+  advanceAmount: Joi.number().min(0).optional(),
+  paidAmount: Joi.number().min(0).optional(),
+  balanceAmount: Joi.number().min(0).optional(),
+  paymentStatus: Joi.string()
+    .valid(...Object.values(INVOICE_PAYMENT_STATUS))
+    .optional(),
+  paymentMode: Joi.string()
+    .valid(...Object.values(PAYMENT_MODE))
+    .optional(),
+  bankId: objectId().optional().allow("", null),
   ...baseApiSchema,
 });
 
